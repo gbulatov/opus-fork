@@ -179,6 +179,15 @@ extern "C" {
 #define OPUS_GET_QEXT_REQUEST 4057
 #define OPUS_SET_IGNORE_EXTENSIONS_REQUEST 4058
 #define OPUS_GET_IGNORE_EXTENSIONS_REQUEST 4059
+/* In-house (radio) extensions, not in upstream Opus. */
+#define OPUS_SET_DRED_DEPTH_REQUEST 4100
+#define OPUS_GET_DRED_DEPTH_REQUEST 4101
+#define OPUS_SET_DRED_QUANT_REQUEST 4102
+#define OPUS_GET_DRED_QUANT_REQUEST 4103
+#define OPUS_SET_DRED_FEC_FIRST_REQUEST 4104
+#define OPUS_GET_DRED_FEC_FIRST_REQUEST 4105
+#define OPUS_SET_DRED_EVERY_REQUEST 4106
+#define OPUS_GET_DRED_EVERY_REQUEST 4107
 
 /** Defines for the presence of extended APIs. */
 #define OPUS_HAVE_OPUS_PROJECTION_H
@@ -653,6 +662,37 @@ extern "C" {
 /** Gets the encoder's configured Deep Redundancy (DRED) maximum number of frames.
   * @hideinitializer */
 #define OPUS_GET_DRED_DURATION(x) OPUS_GET_DRED_DURATION_REQUEST, opus_check_int_ptr(x)
+
+/** In-house: a guaranteed DRED depth. x is the number of frames back (of the
+  * size passed to opus_encode) that every packet's DRED reaches; 0 (default)
+  * leaves DRED to the stock rules (OPUS_SET_DRED_DURATION, the expected loss).
+  * With a depth set, the packet carries exactly the chunks that depth needs,
+  * written in the radio format (the chunk count signalled, no version bytes;
+  * extension DRED_RADIO_EXTENSION_ID). The bitrate set is then the speech's:
+  * DRED's chunks come on top, at a cost the depth and the schedule fix,
+  * whatever the expected loss. VBR only.
+  * @hideinitializer */
+#define OPUS_SET_DRED_DEPTH(x) OPUS_SET_DRED_DEPTH_REQUEST, opus_check_int(x)
+#define OPUS_GET_DRED_DEPTH(x) OPUS_GET_DRED_DEPTH_REQUEST, opus_check_int_ptr(x)
+/** In-house: DRED's quantizer schedule with a depth set. x packs
+  * q0 | dQ << 4 | qmax << 8 | (state_q + 1) << 12, as the stock coder's
+  * parameters (chunk i at q0 + (dQ_table[dQ] i + 8) / 16, at most qmax); state_q
+  * is the initial state's level (0: the same as q0). -1 (default): from the
+  * bitrate, as the stock encoder.
+  * @hideinitializer */
+#define OPUS_SET_DRED_QUANT(x) OPUS_SET_DRED_QUANT_REQUEST, opus_check_int(x)
+#define OPUS_GET_DRED_QUANT(x) OPUS_GET_DRED_QUANT_REQUEST, opus_check_int_ptr(x)
+/** In-house: with a depth set, 1 puts the frame just before in in-band FEC
+  * (LBRR, forced on whatever the rate) and starts DRED one frame further back.
+  * @hideinitializer */
+#define OPUS_SET_DRED_FEC_FIRST(x) OPUS_SET_DRED_FEC_FIRST_REQUEST, opus_check_int(x)
+#define OPUS_GET_DRED_FEC_FIRST(x) OPUS_GET_DRED_FEC_FIRST_REQUEST, opus_check_int_ptr(x)
+/** In-house: with a depth set, DRED in one packet of every x (1, the default:
+  * every packet). The depth is then counted from the packet that carries it,
+  * so set it x - 1 frames deeper to keep the same reach from any packet.
+  * @hideinitializer */
+#define OPUS_SET_DRED_EVERY(x) OPUS_SET_DRED_EVERY_REQUEST, opus_check_int(x)
+#define OPUS_GET_DRED_EVERY(x) OPUS_GET_DRED_EVERY_REQUEST, opus_check_int_ptr(x)
 
 /** Provide external DNN weights from binary object (only when explicitly built without the weights)
   * @hideinitializer */

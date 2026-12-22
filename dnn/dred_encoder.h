@@ -68,4 +68,14 @@ void dred_compute_latents(DREDEnc *enc, const float *pcm, int frame_size, int ex
 
 int dred_encode_silk_frame(DREDEnc *enc, unsigned char *buf, int max_chunks, int max_bytes, int q0, int dQ, int qmax, unsigned char *activity_mem, int arch);
 
+/* In-house radio format: exactly the chunks that reach depth_25 (2.5 ms units
+   back from the packet's start), skipping `skip` 20 ms latents at the new end;
+   the chunk count and the state's level signalled. Returns the bytes written,
+   0 if they do not fit; *chunks the count. */
+int dred_encode_radio_frame(DREDEnc *enc, unsigned char *buf, int depth_25, int skip, int max_bytes, int q0, int dQ, int qmax, int state_q, int *chunks, int arch);
+
+/* The chunks dred_encode_radio_frame will write for that depth, from the
+   encoder's current offset. */
+int dred_radio_chunks(const DREDEnc *enc, int depth_25, int skip);
+
 #endif

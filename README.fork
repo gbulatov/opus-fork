@@ -1,0 +1,25 @@
+opus-fork
+=========
+
+libopus 1.6.1 from Xiph's release tarball (opus-1.6.1.tar.gz, sha256
+6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1), with one
+change on top: a DRED mode for a lossy radio link. This is a modified version
+of Xiph's libopus. It is not made or endorsed by the Xiph.Org Foundation.
+COPYING (BSD-3-Clause) applies to all of it.
+
+What the change adds, to the encoder (the decoder reads both formats with
+opus_dred_parse, as before):
+
+  OPUS_SET_DRED_DEPTH(N)      N frames back in every packet (0: stock DRED)
+  OPUS_SET_DRED_QUANT(x)      the chunks' quantizers, set by the caller
+  OPUS_SET_DRED_FEC_FIRST(1)  LBRR on for the first frame whatever the rate
+  OPUS_SET_DRED_EVERY(k)      DRED in one packet of k (1-16)
+
+- The radio format: DRED in packet extension 125, the chunk count signalled,
+  no version bytes.
+- The bitrate set is the speech's; DRED is sent on top of it.
+- No lone DRED chunk on top of the bitrate when stock DRED is off.
+- Packet durations of 30 and 50 ms beside Opus's own, from the build-time
+  list OPUS_RADIO_FRAME_MS (default "30, 50").
+
+Build it as libopus 1.6.1 (./configure --enable-dred --enable-osce ...).

@@ -36,6 +36,10 @@
 #define DRED_EXPERIMENTAL_BYTES 2
 
 
+/* In-house radio format: the chunk count and the state's level signalled, no
+   version bytes. Both ends are ours; a stock decoder ignores the extension. */
+#define DRED_RADIO_EXTENSION_ID 125
+
 #define DRED_MIN_BYTES 8
 
 /* these are inpart duplicates to the values defined in dred_rdovae_constants.h */

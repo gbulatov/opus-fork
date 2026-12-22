@@ -101,6 +101,15 @@ struct OpusEncoder {
     int          arch;
     int          use_dtx;                 /* general DTX for both SILK and CELT */
     int          fec_config;
+#ifdef ENABLE_DRED
+    /* In-house (radio) settings: a guaranteed DRED depth in frames (0: the
+       stock rules), the quantizer schedule (-1: from the bitrate), and in-band
+       FEC for the frame just before with DRED behind it. */
+    int          dred_depth;
+    int          dred_quant;
+    int          dred_fec_first;
+    int          dred_every;
+#endif
 #ifndef DISABLE_FLOAT_API
     TonalityAnalysisState analysis;
 #endif
@@ -137,6 +146,9 @@ struct OpusEncoder {
     int          dred_dQ;
     int          dred_qmax;
     int          dred_target_chunks;
+    int          dred_state_q;
+    int          dred_packet_samples; /* the whole packet's duration, for the depth */
+    int          dred_packet_count;   /* packets since DRED was last sent, radio mode */
     unsigned char activity_mem[DRED_MAX_FRAMES*4]; /* 2.5ms resolution*/
 #endif
     int          nonfinal_frame; /* current frame is not the final in a packet */
@@ -287,6 +299,10 @@ int opus_encoder_init(OpusEncoder* st, opus_int32 Fs, int channels, int applicat
 #ifdef ENABLE_DRED
     /* Initialize DRED Encoder */
     dred_encoder_init( &st->dred_encoder, Fs, channels );
+    st->dred_depth = 0;
+    st->dred_quant = -1;
+    st->dred_fec_first = 0;
+    st->dred_every = 1;
 #endif
 
     st->use_vbr = 1;
@@ -710,6 +726,41 @@ static opus_int32 compute_dred_bitrate(OpusEncoder *st, opus_int32 bitrate_bps, 
    q0 = IMIN(15, IMAX(4, 51 - 3*EC_ILOG(IMAX(1, bitrate_bps-bitrate_offset))));
    dQ = bitrate_bps-bitrate_offset > 36000 ? 3 : 5;
    qmax = 15;
+   st->dred_state_q = q0;
+   if (st->dred_depth > 0) {
+      /* The radio mode: the depth sets the chunks, the schedule their levels;
+         the bitrate set is the speech's, and DRED's chunks come on top, at a
+         cost the depth and the schedule fix, whatever the expected loss. (Taken
+         out of the bitrate instead, at 8-16 kbit/s the fixed part of DRED left
+         the speech at its 6 kbit/s floor.) */
+      int n, skip, bits, i;
+      if (st->dred_quant >= 0) {
+         q0 = st->dred_quant & 15;
+         dQ = (st->dred_quant >> 4) & 7;
+         qmax = IMAX(q0, (st->dred_quant >> 8) & 15);
+         st->dred_state_q = ((st->dred_quant >> 12) & 31) ? ((st->dred_quant >> 12) & 31) - 1 : q0;
+         if (qmax == q0) dQ = 0;
+      } else {
+         /* Without a schedule: the stock levels, from the bitrate with no
+            offset taken off, as the share is not the loss heuristic's. */
+         q0 = IMIN(15, IMAX(4, 51 - 3*EC_ILOG(IMAX(1, bitrate_bps))));
+         st->dred_state_q = q0;
+      }
+      if (q0 >= 14 || dQ == 0) qmax = 15;
+      if (q0 < 14 && dQ > 0 && qmax == q0) qmax = q0 + 1;
+      skip = st->dred_fec_first ? st->dred_packet_samples/(st->Fs/50) : 0;
+      n = dred_radio_chunks(&st->dred_encoder, st->dred_depth*st->dred_packet_samples*400/st->Fs, skip);
+      /* Framing (3), the header and state, then each chunk, as estimated. */
+      bits = 8*3 + 32 + (int)(50.f + dred_bits_table[st->dred_state_q]);
+      for (i=0;i<n;i++) bits += (int)dred_bits_table[compute_quantizer(q0, dQ, qmax, i)];
+      (void)bits;
+      dred_bitrate = 0;
+      st->dred_q0 = q0;
+      st->dred_dQ = dQ;
+      st->dred_qmax = qmax;
+      st->dred_target_chunks = n;
+      return dred_bitrate;
+   }
    target_dred_bitrate = IMAX(0, (int)(dred_frac*(bitrate_bps-bitrate_offset)));
    if (st->dred_duration > 0) {
       opus_int32 target_bits = bitrate_to_bits(target_dred_bitrate, st->Fs, frame_size);
@@ -720,8 +771,11 @@ static opus_int32 compute_dred_bitrate(OpusEncoder *st, opus_int32 bitrate_bps, 
    }
    dred_bitrate = IMIN(target_dred_bitrate, bits_to_bitrate(max_dred_bits, st->Fs, frame_size));
    /* If we can't afford enough bits, don't bother with DRED at all. */
-   if (target_chunks < 2)
+   if (target_chunks < 2) {
       dred_bitrate = 0;
+      /* Nor send the one chunk (15 ms back) on top of the bitrate. */
+      target_chunks = 0;
+   }
    st->dred_q0 = q0;
    st->dred_dQ = dQ;
    st->dred_qmax = qmax;
@@ -824,6 +878,23 @@ void downmix_int24(const void *_x, opus_val32 *y, int subframe, int offset, int 
    }
 }
 
+/* In-house: packet durations beyond Opus's own (2.5-60, 80, 100, 120 ms),
+   fixed at build time, made of 10 ms frames in one code-3 packet, which any
+   decoder reads (a packet may hold up to 120 ms of frames of one size). For
+   example 30 and 50 ms (3 and 5 frames), 50 ms to match a 50 ms dwell. */
+#ifndef OPUS_RADIO_FRAME_MS
+#define OPUS_RADIO_FRAME_MS 30, 50
+#endif
+static int radio_frame_size(opus_int32 frame_size, opus_int32 Fs)
+{
+   static const int ms[] = { OPUS_RADIO_FRAME_MS };
+   unsigned i;
+   for (i=0;i<sizeof(ms)/sizeof(ms[0]);i++)
+      if (ms[i] > 0 && ms[i] % 10 == 0 && ms[i] <= 120 && frame_size*1000 == ms[i]*Fs)
+         return 1;
+   return 0;
+}
+
 opus_int32 frame_size_select(int application, opus_int32 frame_size, int variable_duration, opus_int32 Fs)
 {
    int new_size;
@@ -844,7 +915,8 @@ opus_int32 frame_size_select(int application, opus_int32 frame_size, int variabl
       return -1;
    if (400*new_size!=Fs   && 200*new_size!=Fs   && 100*new_size!=Fs   &&
         50*new_size!=Fs   &&  25*new_size!=Fs   &&  50*new_size!=3*Fs &&
-        50*new_size!=4*Fs &&  50*new_size!=5*Fs &&  50*new_size!=6*Fs)
+        50*new_size!=4*Fs &&  50*new_size!=5*Fs &&  50*new_size!=6*Fs &&
+        !radio_frame_size(new_size, Fs))
       return -1;
    if (application == OPUS_APPLICATION_RESTRICTED_SILK && new_size < Fs/100)
       return -1;
@@ -1334,6 +1406,7 @@ opus_int32 opus_encode_native(OpusEncoder *st, const opus_res *pcm, int frame_si
     }
 #ifdef ENABLE_DRED
     /* Allocate some of the bits to DRED if needed. */
+    st->dred_packet_samples = frame_size;
     dred_bitrate_bps = compute_dred_bitrate(st, st->bitrate_bps, frame_size);
     st->bitrate_bps -= dred_bitrate_bps;
 #endif
@@ -1674,6 +1747,14 @@ opus_int32 opus_encode_native(OpusEncoder *st, const opus_res *pcm, int frame_si
 #endif
     st->silk_mode.LBRR_coded = decide_fec(st->silk_mode.useInBandFEC, st->silk_mode.packetLossPercentage,
           st->silk_mode.LBRR_coded, st->mode, &st->bandwidth, equiv_rate);
+#ifdef ENABLE_DRED
+    /* In-house: the frame just before goes in in-band FEC whatever the rate,
+       and DRED starts behind it. */
+    if (st->dred_depth > 0 && st->dred_fec_first && st->mode != MODE_CELT_ONLY) {
+       st->silk_mode.useInBandFEC = 1;
+       st->silk_mode.LBRR_coded = 1;
+    }
+#endif
     if (st->application != OPUS_APPLICATION_RESTRICTED_SILK)
         celt_encoder_ctl(celt_enc, OPUS_SET_LSB_DEPTH(lsb_depth));
 
@@ -1695,7 +1776,8 @@ opus_int32 opus_encode_native(OpusEncoder *st, const opus_res *pcm, int frame_si
         st->mode = MODE_SILK_ONLY;
 
     /* Can't support higher than >60 ms frames, and >20 ms when in Hybrid or CELT-only modes */
-    if ((frame_size > st->Fs/50 && (st->mode != MODE_SILK_ONLY)) || frame_size > 3*st->Fs/50)
+    if ((frame_size > st->Fs/50 && (st->mode != MODE_SILK_ONLY)) || frame_size > 3*st->Fs/50
+        || radio_frame_size(frame_size, st->Fs))
     {
        int enc_frame_size;
        int nb_frames;
@@ -1710,7 +1792,9 @@ opus_int32 opus_encode_native(OpusEncoder *st, const opus_res *pcm, int frame_si
        int dtx_count = 0;
        int bak_to_mono;
 
-       if (st->mode == MODE_SILK_ONLY)
+       if (radio_frame_size(frame_size, st->Fs))
+         enc_frame_size = st->Fs/100;    /* in-house sizes: 10 ms frames */
+       else if (st->mode == MODE_SILK_ONLY)
        {
          if (frame_size == 2*st->Fs/25)  /* 80 ms -> 2x 40 ms */
            enc_frame_size = st->Fs/25;
@@ -1783,9 +1867,17 @@ opus_int32 opus_encode_native(OpusEncoder *st, const opus_res *pcm, int frame_si
           frame_redundancy = redundancy && (frame_to_celt || (!to_celt && i==0));
 
           curr_max = IMIN(bitrate_to_bits(st->bitrate_bps, st->Fs, enc_frame_size)/8, max_len_sum/nb_frames);
+          /* In-house sizes are 10 ms frames: in VBR the rate control already
+             aims at the bitrate, and a per-frame cap at the mean starves SILK
+             at low rates (a 10 ms frame at 6 kbit/s is 7 bytes). */
+          if (st->use_vbr && radio_frame_size(frame_size, st->Fs))
+             curr_max = max_len_sum/nb_frames;
 #ifdef ENABLE_DRED
           curr_max = IMIN(curr_max, (max_len_sum-bitrate_to_bits(dred_bitrate_bps, st->Fs, frame_size)/8)/nb_frames);
           if (first_frame) curr_max += bitrate_to_bits(dred_bitrate_bps, st->Fs, frame_size)/8;
+          /* The radio mode's depth is a promise: in VBR the first frame gets
+             the room its DRED needs, whatever the estimate said. */
+          if (first_frame && st->dred_depth > 0 && st->use_vbr) curr_max += DRED_MAX_DATA_SIZE;
 #endif
 #ifdef ENABLE_QEXT
           /* Leave room for signaling the extension size once we repacketize. */
@@ -2601,7 +2693,34 @@ static opus_int32 opus_encode_frame_native(OpusEncoder *st, const opus_res *pcm,
     ret += 1+redundancy_bytes;
     apply_padding = !st->use_vbr;
 #ifdef ENABLE_DRED
-    if (st->dred_duration > 0 && st->dred_encoder.loaded && first_frame) {
+    if (st->dred_depth > 0 && st->dred_encoder.loaded && first_frame
+          && (st->dred_every <= 1 || st->dred_packet_count++ % st->dred_every == 0)) {
+       /* The radio format: exactly the chunks the depth needs, the count
+          signalled, no version bytes. */
+       opus_extension_data extension;
+       unsigned char buf[DRED_MAX_DATA_SIZE];
+       int dred_bytes_left, dred_bytes, chunks, skip;
+       dred_bytes_left = IMIN(DRED_MAX_DATA_SIZE, orig_max_data_bytes-ret-3);
+       dred_bytes_left -= (dred_bytes_left+1)/255;
+       skip = st->dred_fec_first ? st->dred_packet_samples/(st->Fs/50) : 0;
+       dred_bytes = dred_bytes_left < DRED_MIN_BYTES ? 0 : dred_encode_radio_frame(&st->dred_encoder, buf,
+             st->dred_depth*st->dred_packet_samples*400/st->Fs, skip, dred_bytes_left,
+             st->dred_q0, st->dred_dQ, st->dred_qmax, st->dred_state_q, &chunks, st->arch);
+       if (dred_bytes > 0) {
+          extension.id = DRED_RADIO_EXTENSION_ID;
+          extension.frame = 0;
+          extension.data = buf;
+          extension.len = dred_bytes;
+          ret = opus_packet_pad_impl(data, ret, orig_max_data_bytes, !st->use_vbr, &extension, 1);
+          if (ret < 0)
+          {
+             RESTORE_STACK;
+             return OPUS_INTERNAL_ERROR;
+          }
+          apply_padding = 0;
+       }
+    } else
+    if (st->dred_depth == 0 && st->dred_duration > 0 && st->dred_encoder.loaded && first_frame) {
        opus_extension_data extension;
        unsigned char buf[DRED_MAX_DATA_SIZE];
        int dred_chunks;
@@ -3215,6 +3334,89 @@ int opus_encoder_ctl(OpusEncoder *st, int request, ...)
                goto bad_arg;
             }
             *value = st->dred_duration;
+        }
+        break;
+        case OPUS_SET_DRED_DEPTH_REQUEST:
+        {
+            opus_int32 value = va_arg(ap, opus_int32);
+            if(value<0 || value>DRED_MAX_FRAMES)
+            {
+               goto bad_arg;
+            }
+            st->dred_depth = value;
+            /* The latents are computed only with a duration set. */
+            if (value > 0 && st->dred_duration == 0) st->dred_duration = DRED_MAX_FRAMES;
+            st->silk_mode.useDRED = value > 0 || st->dred_duration > 0;
+        }
+        break;
+        case OPUS_GET_DRED_DEPTH_REQUEST:
+        {
+            opus_int32 *value = va_arg(ap, opus_int32*);
+            if (!value)
+            {
+               goto bad_arg;
+            }
+            *value = st->dred_depth;
+        }
+        break;
+        case OPUS_SET_DRED_QUANT_REQUEST:
+        {
+            opus_int32 value = va_arg(ap, opus_int32);
+            if(value<-1 || (value >= 0 && ((value & 15) > 15 || ((value >> 12) & 31) > 16)))
+            {
+               goto bad_arg;
+            }
+            st->dred_quant = value;
+        }
+        break;
+        case OPUS_GET_DRED_QUANT_REQUEST:
+        {
+            opus_int32 *value = va_arg(ap, opus_int32*);
+            if (!value)
+            {
+               goto bad_arg;
+            }
+            *value = st->dred_quant;
+        }
+        break;
+        case OPUS_SET_DRED_FEC_FIRST_REQUEST:
+        {
+            opus_int32 value = va_arg(ap, opus_int32);
+            if(value<0 || value>1)
+            {
+               goto bad_arg;
+            }
+            st->dred_fec_first = value;
+        }
+        break;
+        case OPUS_SET_DRED_EVERY_REQUEST:
+        {
+            opus_int32 value = va_arg(ap, opus_int32);
+            if(value<1 || value>16)
+            {
+               goto bad_arg;
+            }
+            st->dred_every = value;
+        }
+        break;
+        case OPUS_GET_DRED_EVERY_REQUEST:
+        {
+            opus_int32 *value = va_arg(ap, opus_int32*);
+            if (!value)
+            {
+               goto bad_arg;
+            }
+            *value = st->dred_every;
+        }
+        break;
+        case OPUS_GET_DRED_FEC_FIRST_REQUEST:
+        {
+            opus_int32 *value = va_arg(ap, opus_int32*);
+            if (!value)
+            {
+               goto bad_arg;
+            }
+            *value = st->dred_fec_first;
         }
         break;
 #endif

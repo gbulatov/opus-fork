@@ -380,3 +380,83 @@ int dred_encode_silk_frame(DREDEnc *enc, unsigned char *buf, int max_chunks, int
     ec_enc_done(&ec_encoder);
     return ec_buffer_fill;
 }
+
+int dred_radio_chunks(const DREDEnc *enc, int depth_25, int skip)
+{
+    /* The decoder's offset is the encoder's less 8 per skipped latent, and the
+       reach 16 n - offset, in 2.5 ms units (40 ms a chunk). */
+    int doff = enc->dred_offset - 8*skip;
+    int n = (depth_25 + doff + 15)/16;
+    return IMAX(1, IMIN(n, DRED_MAX_LATENTS));
+}
+
+int dred_encode_radio_frame(DREDEnc *enc, unsigned char *buf, int depth_25, int skip, int max_bytes, int q0, int dQ, int qmax, int state_q, int *chunks, int arch)
+{
+    ec_enc ec_encoder;
+    int i;
+    int n;
+    int avail;
+    int latent_offset;
+    int total_offset;
+    int bytes;
+
+    *chunks = 0;
+    latent_offset = enc->latent_offset + skip;
+    n = dred_radio_chunks(enc, depth_25, skip);
+    /* At the start of a stream fewer latents exist. */
+    avail = (enc->latents_buffer_fill - latent_offset)/2;
+    n = IMIN(n, avail);
+    if (n < 1) return 0;
+    total_offset = 16 - (enc->dred_offset - 8*skip);
+    celt_assert(total_offset >= 0);
+    ec_enc_init(&ec_encoder, buf, max_bytes);
+    ec_enc_uint(&ec_encoder, q0, 16);
+    ec_enc_uint(&ec_encoder, dQ, 8);
+    if (total_offset > 31) {
+       ec_enc_uint(&ec_encoder, 1, 2);
+       ec_enc_uint(&ec_encoder, total_offset>>5, 256);
+       ec_enc_uint(&ec_encoder, total_offset&31, 32);
+    } else {
+       ec_enc_uint(&ec_encoder, 0, 2);
+       ec_enc_uint(&ec_encoder, total_offset, 32);
+    }
+    celt_assert(qmax >= q0);
+    if (q0 < 14 && dQ > 0) {
+      int nvals;
+      celt_assert(qmax > q0);
+      nvals = 15 - (q0 + 1);
+      ec_encode(&ec_encoder, qmax >= 15 ? 0 : nvals + qmax - (q0 + 1),
+        qmax >= 15 ? nvals : nvals + qmax - q0, 2*nvals);
+    }
+    ec_enc_uint(&ec_encoder, state_q, 16);
+    ec_enc_uint(&ec_encoder, n - 1, DRED_MAX_LATENTS);
+    dred_encode_latents(
+        &ec_encoder,
+        &enc->state_buffer[latent_offset*DRED_STATE_DIM],
+        dred_state_quant_scales_q8 + state_q*DRED_STATE_DIM,
+        dred_state_dead_zone_q8 + state_q*DRED_STATE_DIM,
+        dred_state_r_q8 + state_q*DRED_STATE_DIM,
+        dred_state_p0_q8 + state_q*DRED_STATE_DIM,
+        DRED_STATE_DIM,
+        arch);
+    for (i = 0; i < n; i++)
+    {
+        int offset = compute_quantizer(q0, dQ, qmax, i) * DRED_LATENT_DIM;
+        dred_encode_latents(
+            &ec_encoder,
+            enc->latents_buffer + (2*i+latent_offset) * DRED_LATENT_DIM,
+            dred_latent_quant_scales_q8 + offset,
+            dred_latent_dead_zone_q8 + offset,
+            dred_latent_r_q8 + offset,
+            dred_latent_p0_q8 + offset,
+            DRED_LATENT_DIM,
+            arch
+        );
+    }
+    if (ec_tell(&ec_encoder) > 8*max_bytes) return 0;
+    bytes = (ec_tell(&ec_encoder)+7)/8;
+    ec_enc_shrink(&ec_encoder, bytes);
+    ec_enc_done(&ec_encoder);
+    *chunks = n;
+    return bytes;
+}

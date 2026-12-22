@@ -1463,7 +1463,7 @@ bad_arg:
 }
 
 #ifdef ENABLE_DRED
-static int dred_find_payload(const unsigned char *data, opus_int32 len, const unsigned char **payload, int *dred_frame_offset)
+static int dred_find_payload(const unsigned char *data, opus_int32 len, const unsigned char **payload, int *dred_frame_offset, int *radio)
 {
    OpusExtensionIterator iter;
    opus_extension_data ext;
@@ -1476,6 +1476,7 @@ static int dred_find_payload(const unsigned char *data, opus_int32 len, const un
    int ret;
 
    *payload = NULL;
+   *radio = 0;
    /* Get the padding section of the packet. */
    ret = opus_packet_parse_impl(data, len, 0, NULL, frames, size, NULL, NULL,
     &padding, &padding_len);
@@ -1483,6 +1484,15 @@ static int dred_find_payload(const unsigned char *data, opus_int32 len, const un
       return ret;
    nb_frames = ret;
    frame_size = opus_packet_get_samples_per_frame(data, 48000);
+   /* The in-house radio format first: no version bytes. */
+   opus_extension_iterator_init(&iter, padding, padding_len, nb_frames);
+   ret = opus_extension_iterator_find(&iter, &ext, DRED_RADIO_EXTENSION_ID);
+   if (ret > 0 && ext.len > 0) {
+      *dred_frame_offset = ext.frame*frame_size/120;
+      *payload = ext.data;
+      *radio = 1;
+      return ext.len;
+   }
    opus_extension_iterator_init(&iter, padding, padding_len, nb_frames);
    for (;;) {
       ret = opus_extension_iterator_find(&iter, &ext, DRED_EXTENSION_ID);
@@ -1551,10 +1561,11 @@ int opus_dred_parse(OpusDREDDecoder *dred_dec, OpusDRED *dred, const unsigned ch
    const unsigned char *payload;
    opus_int32 payload_len;
    int dred_frame_offset=0;
+   int radio=0;
    VALIDATE_DRED_DECODER(dred_dec);
    if (!dred_dec->loaded) return OPUS_UNIMPLEMENTED;
    dred->process_stage = -1;
-   payload_len = dred_find_payload(data, len, &payload, &dred_frame_offset);
+   payload_len = dred_find_payload(data, len, &payload, &dred_frame_offset, &radio);
    if (payload_len < 0)
       return payload_len;
    if (payload != NULL)
@@ -1563,7 +1574,7 @@ int opus_dred_parse(OpusDREDDecoder *dred_dec, OpusDRED *dred, const unsigned ch
       int min_feature_frames;
       offset = 100*max_dred_samples/sampling_rate;
       min_feature_frames = IMIN(2 + offset, 2*DRED_NUM_REDUNDANCY_FRAMES);
-      dred_ec_decode(dred, payload, payload_len, min_feature_frames, dred_frame_offset);
+      dred_ec_decode(dred, payload, payload_len, min_feature_frames, dred_frame_offset, radio);
       if (!defer_processing)
          opus_dred_process(dred_dec, dred, dred);
       if (dred_end) *dred_end = IMAX(0, -dred->dred_offset*sampling_rate/400);

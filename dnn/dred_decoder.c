@@ -49,8 +49,10 @@ void dred_decode_latents(ec_dec *dec, float *x, const opus_uint8 *scale, const o
     }
 }
 
-int dred_ec_decode(OpusDRED *dec, const opus_uint8 *bytes, int num_bytes, int min_feature_frames, int dred_frame_offset)
+int dred_ec_decode(OpusDRED *dec, const opus_uint8 *bytes, int num_bytes, int min_feature_frames, int dred_frame_offset, int radio)
 {
+  int state_q;
+  int nb_chunks;
   ec_dec ec;
   int q_level;
   int i;
@@ -95,7 +97,16 @@ int dred_ec_decode(OpusDRED *dec, const opus_uint8 *bytes, int num_bytes, int mi
       ec_dec_update(&ec, 0, nvals, ft);
     }
   }
-  state_qoffset = q0*DRED_STATE_DIM;
+  if (radio) {
+    /* The radio format says how many chunks follow, so the last one is read
+       however few bits it took, and at what level the state was coded. */
+    state_q = ec_dec_uint(&ec, 16);
+    nb_chunks = ec_dec_uint(&ec, DRED_MAX_LATENTS) + 1;
+  } else {
+    state_q = q0;
+    nb_chunks = DRED_MAX_LATENTS;
+  }
+  state_qoffset = state_q*DRED_STATE_DIM;
   dred_decode_latents(
       &ec,
       dec->state,
@@ -105,10 +116,11 @@ int dred_ec_decode(OpusDRED *dec, const opus_uint8 *bytes, int num_bytes, int mi
       DRED_STATE_DIM);
 
   /* decode newest to oldest and store oldest to newest */
-  for (i = 0; i < IMIN(DRED_NUM_REDUNDANCY_FRAMES, (min_feature_frames+1)/2); i += 2)
+  for (i = 0; i < IMIN(IMIN(DRED_NUM_REDUNDANCY_FRAMES, (min_feature_frames+1)/2), 2*nb_chunks); i += 2)
   {
-      /* FIXME: Figure out how to avoid missing a last frame that would take up < 8 bits. */
-      if (8*num_bytes - ec_tell(&ec) <= 7)
+      /* FIXME: Figure out how to avoid missing a last frame that would take up < 8 bits.
+         (The radio format signals the count instead.) */
+      if (!radio && 8*num_bytes - ec_tell(&ec) <= 7)
          break;
       q_level = compute_quantizer(q0, dQ, qmax, i/2);
       offset = q_level*DRED_LATENT_DIM;
